@@ -23,6 +23,14 @@ The top-level `README.md` should briefly explain this workflow and tell people t
   - Splits diagnostic output across blank-line-separated stanzas: location on its own line, blank, then message. Older format puts them in one stanza. Handle both.
 - Java 8 is what `tlc` uses but anything modern works for SANY/TLC invocation.
 
+## Runtime tools
+
+The server expects three external tools on `$PATH` (resolved at runtime):
+
+- **`java`** — for SANY and TLC. Resolved via `$JAVA` → `PATH` → `tlc`/`pcal` wrapper introspection.
+- **`tla2tools.jar`** — bundles SANY (parser/semantic analyzer) and TLC (model checker). Resolved via `$TLA_TOOLS_JAR` → `tlc`/`pcal`/`tlapm` wrapper introspection → `/usr/local/share/java`, `/usr/share/java`, `/opt/tlaplus`.
+- **`tlapm`** — for TLAPS proof verification. Resolved by the OS via `$PATH`. If absent, the prove commands surface a `window/showMessage` error and degrade gracefully — every other feature still works. (On NixOS: `nix-shell -p tlaps` provides it.)
+
 ## Stack
 
 - `tower-lsp = "0.20"` over `tokio` (`features = ["full"]`), stdio transport
@@ -54,8 +62,10 @@ tla_lsp/                       # repo root
     │   ├── symbols.rs         # regex-based symbol extraction + find_definition
     │   ├── builtins.rs        # static hover docs for built-in operators
     │   ├── completion.rs      # built-ins + keywords + in-buffer symbols
+    │   ├── references.rs      # textDocument/references (workspace-wide; reuses rename's scanner)
     │   ├── rename.rs          # prepareRename + rename (cross-file, comment/string aware)
-    │   └── tlc.rs             # TLC subprocess + custom `tla/tlcOutput` notification
+    │   ├── tlc.rs             # TLC subprocess + custom `tla/tlcOutput` notification
+    │   └── tlaps.rs           # tlapm subprocess + toolbox-mode parser + `tla/tlapsObligation`
     ├── tests/
     │   └── sany_smoke.rs      # actually shells out to SANY; skips if unavailable
     ├── scripts/
@@ -73,7 +83,8 @@ completion_provider: { trigger_characters: ["!", "/", "\\", "."] }
 document_symbol_provider: true
 definition_provider: true
 rename_provider: { prepare_provider: true }
-execute_command_provider: { commands: ["tla.runTLC"] }
+references_provider: true
+execute_command_provider: { commands: ["tla.runTLC", "tla.cancelTLC", "tla.proveModule", "tla.proveAtCursor", "tla.cancelTLAPS"] }
 ```
 
 Capture the workspace root from `initialize`'s `workspace_folders[0]` (or fall back to `root_uri`); store it in `Backend` behind a `tokio::sync::RwLock<Option<PathBuf>>` so cross-file rename and workspace search can read it.
@@ -132,6 +143,14 @@ Returned for every `textDocument/completion` request:
 
 Dedupe by name.
 
+### 5b. References (`textDocument/references`)
+
+`references_provider: true`. For the symbol under the cursor, walk every `*.tla` file under the workspace root using the same comment/string-aware identifier scanner the rename feature uses, and return all occurrences as `Location`s. Refuse short identifiers (length < 2) and reserved keywords up front so `gr` doesn't dump every occurrence of `i` or `LET` in a project.
+
+Honor `params.context.includeDeclaration`: when false, run `symbols::find_definition` against each unique URI in the result set (memoized) and drop any location whose range matches the declaration's selection range. The declaration may live in a different module than the cursor, so iterate per-URI rather than only checking the originating file.
+
+The helpers `find_identifier_occurrences`, `find_tla_files`, `open_buffer_text_for`, and `canon` are shared with `rename.rs`; expose them as `pub(crate)` rather than duplicating the logic.
+
 ### 6. Rename (`textDocument/rename` + `textDocument/prepareRename`)
 
 `prepareRename` returns the precise range of the identifier under the cursor and **refuses** keywords/reserved words plus anything that doesn't look like a valid TLA+ identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -149,6 +168,103 @@ Dedupe by name.
 - **Module-name special case:** if the cursor sits on the name in `---- MODULE Foo ----` AND the file's basename is `Foo.tla`, append a `RenameFile` resource operation (`old_uri` → `new_uri = same dir + new_name + ".tla"`) so the file is renamed in the same atomic apply. This requires the client to advertise `workspace.workspaceEdit.resourceOperations: ["rename", ...]`. Neovim does this by default; nothing extra needed on the editor side.
 
 Unit-test the occurrence scanner: word-boundary discipline (`Foo` should not match inside `FooBar`), line comment skipping, block comment skipping, nested block comments, and string-literal skipping.
+
+### 7c. Cancellation for long-running TLC and TLAPS
+
+Both runners can take minutes-to-hours; users need a way out short of `:LspRestart`. Define:
+
+```rust
+pub type CancelSlot = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+```
+
+Backend holds two slots: `cancel_tlc` and `cancel_tlaps`. At the top of each runner, call:
+
+```rust
+async fn install_cancel(slot: &CancelSlot) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    let mut guard = slot.lock().await;
+    if let Some(prev) = guard.take() { let _ = prev.send(()); }
+    *guard = Some(tx);
+    rx
+}
+```
+
+…which both **cancels any in-flight run** for that tool (so launching a new `:TlaCheck` while one is running aborts the old one cleanly) and returns the receiver the new run uses. Then in the runner:
+
+```rust
+tokio::select! {
+    _ = cancel_rx => {
+        let _ = child.start_kill();
+        let status = child.wait().await?;
+        cancelled = true;
+        exit_code = status.code().unwrap_or(-1);  // -1 on signal
+    }
+    result = child.wait() => {
+        let status = result?;
+        cancelled = false;
+        exit_code = status.code().unwrap_or(-1);
+    }
+}
+```
+
+Send `kind: "cancelled"` (instead of `"finished"`) on the existing notification stream so the editor renders it distinctly. Two new LSP commands trigger cancellation:
+
+- **`tla.cancelTLC`** — `tx.send(())` on `cancel_tlc`'s slot. Returns nothing; sends a `window/showMessage INFO` toast `"TLC: cancel signalled"` (or `"TLC: nothing running"` if the slot is empty / its receiver was dropped).
+- **`tla.cancelTLAPS`** — same shape on `cancel_tlaps`.
+
+In Neovim: register `:TlaCheckStop` and `:TlaProveStop` user commands wired to those workspace commands, plus `<leader>tx` for stop-the-prove (TLC stop has no shortcut by default — feels destructive enough to warrant the explicit command).
+
+In both `tla/tlcOutput` and `tla/tlapsObligation` handlers, add a `cancelled` event branch that appends `── ⊘ TLC cancelled (exit N) ──` (or TLAPS) to the buffer and emits `vim.notify(..., vim.log.levels.WARN)`.
+
+### 7b. TLAPS proof runner (`workspace/executeCommand` + custom notification)
+
+Two LSP commands:
+
+- **`tla.proveModule`** — verify every obligation in a module. Argument: a path (string) or `{ "path": "..." }`. Runs `tlapm --toolbox 0 0 -I <dir> <module>.tla`.
+- **`tla.proveAtCursor`** — verify just the obligation under the user's cursor. Argument: `{ "path": "...", "line": <0-indexed> }`. Runs `tlapm --toolbox <line+1> <line+1> -I <dir> <module>.tla` (1-indexed for tlapm's CLI).
+
+Both commands `tokio::spawn` a runner so the executeCommand request returns immediately. The runner spawns `tlapm` with `current_dir = <module's dir>`, `stdout` and `stderr` piped.
+
+**Critical:** in tlapm 1.4.5, the structured toolbox markers (`@!!BEGIN ... @!!END`) are emitted on **stderr**, not stdout. Stdout carries only an informational banner and fingerprint-cache notes. Parse stderr for events; forward stdout as raw lines.
+
+The toolbox protocol: each event is a block opened by a line `@!!BEGIN`, closed by `@!!END`, with `@!!key:value` lines in between. Two event types matter:
+
+- `@!!type:obligation` — fields: `id` (int), `loc` (line:col:line:col, 1-indexed), `status` (`to be proved` | `being proved` | `proved` | `failed` | `trivial`), `prover` (e.g. `smt`, `zenon`, `isabelle`), `meth`, `reason` (only on failed: `timeout`, `false`, etc.), `already` (`true` if loaded from cache instead of freshly proved), and an optional `@!!obl:` block whose value continues on subsequent lines until `@!!END`.
+- `@!!type:obligationsnumber` — total count of obligations to verify (`@!!count:N`).
+
+A single obligation typically produces 2–4 events as tlapm cycles through backends: `to be proved` → `being proved [smt]` → `proved [smt]` (or → `failed [smt]` → `being proved [zenon]` → … → `failed [isabelle]`).
+
+Stream them via a custom notification:
+
+```rust
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TlapsEventParams {
+    pub kind: String,                // "started" | "count" | "obligation" | "stdout" | "stderr" | "finished"
+    pub spec: Option<String>,
+    pub spec_dir: Option<String>,
+    pub total: Option<u32>,          // count
+    pub id: Option<u32>,             // obligation
+    pub range: Option<Range>,        // obligation
+    pub status: Option<String>,
+    pub prover: Option<String>,
+    pub method: Option<String>,
+    pub reason: Option<String>,
+    pub already: Option<bool>,       // true = from fingerprint cache
+    pub obl: Option<String>,         // obligation text
+    pub line: Option<String>,        // stdout/stderr passthrough
+    pub exit_code: Option<i32>,      // finished
+}
+pub enum TlapsObligationNotification {}
+impl tower_lsp::lsp_types::notification::Notification for TlapsObligationNotification {
+    type Params = TlapsEventParams;
+    const METHOD: &'static str = "tla/tlapsObligation";
+}
+```
+
+**Incremental verification (the "fun" part) comes for free**: tlapm caches fingerprinted obligation results in `<spec_dir>/.tlaps/`. Re-running on a slightly-edited file completes in milliseconds for unchanged obligations and emits `proved` events with `already:true`. The editor uses that flag to render cached vs. freshly-proved obligations differently (see Neovim integration below).
+
+Unit-test the parser against four fixtures: a simple obligation event, a count event, an obligation with a multi-line `@!!obl:` body, and a full proof session (multiple obligations, mixed proved/failed, with cache hits).
 
 ### 7. TLC runner (`workspace/executeCommand` + custom notification)
 
@@ -210,6 +326,31 @@ Register `vim.lsp.handlers['tla/tlcOutput']` **before** the `lspconfig.tla_lsp.s
   - If any qf entries: `setqflist({}, ' ', { title='TLC trace', items=qf })`, `:copen`, and `vim.notify` an error summary
   - On exit 0: `vim.notify('TLC succeeded')`
 
+### a2) TLAPS proof streaming + inline status marks
+
+Register `vim.lsp.handlers['tla/tlapsObligation']`. Maintain two namespaces: `mark_ns = nvim_create_namespace('tlaps_obligations')` for inline virtual-text and `diag_ns = nvim_create_namespace('tlaps_diagnostics')` for failed-obligation diagnostics (using its own namespace means TLAPS diagnostics don't clobber SANY's).
+
+Behavior per event kind:
+
+- `started`: ensure a `TLAPS Output` scratch buffer in a `botright 15split`, clear it, clear any previous extmarks/diagnostics from the spec buffer.
+- `count`: append `  N obligations to verify` to the proof buffer.
+- `obligation`: replace the line's existing extmark with new virtual text reflecting the latest status. Suggested rendering:
+  - `proved` + `already=false` → `✓ proved [smt]` in `DiagnosticOk`
+  - `proved` + `already=true`  → `✓ cached` in `Comment` (visually quieter — these are instant cache hits)
+  - `failed` → `✗ failed [isabelle]` in `DiagnosticError` + push a `vim.diagnostic` entry into `diag_ns` with severity Error, source `tlaps`, message `proof failed (prover=…, reason=…)`
+  - `being proved` → `⟳ proving [zenon]` in `DiagnosticInfo`
+  - `to be proved` → `⋯ pending` in `Comment`
+  - `trivial` → `· trivial` in `Comment`
+
+  Always `del_extmark` any previous mark on that line first so the inline annotation always shows the *latest* status, not the whole sequence.
+- `stdout`: append the line to the proof buffer.
+- `stderr`: filter out toolbox markers (`@!!`-prefixed) and append unstructured warnings/errors with a `!! ` prefix.
+- `finished`: append a footer, `vim.notify` success or "N failed obligation(s)".
+
+Buffer-local commands on `tla` filetype:
+- `:TlaProve`   → `tla.proveModule` for the current buffer
+- `:TlaProveAt` → `tla.proveAtCursor` with `{ path, line = cursor_row - 1 }` (LSP convention is 0-indexed; vim's `nvim_win_get_cursor` is 1-indexed).
+
 ### b) `lspconfig.tla_lsp` registration
 
 Custom server (lspconfig has no upstream definition): `cmd = { '/home/tombert/tla_lsp/release/target/release/tla_lsp' }`, `filetypes = { 'tla' }`, `root_dir = lspconfig.util.root_pattern('.git', '*.tla')`, `single_file_support = true`. Plug in `cmp_nvim_lsp.default_capabilities()` if available.
@@ -222,11 +363,14 @@ Buffer-local on `tla` files:
 |---|---|
 | `K` | `vim.lsp.buf.hover` |
 | `gd` | `vim.lsp.buf.definition` |
-| `gr` | `vim.lsp.buf.references` |
+| `gr` | `vim.lsp.buf.references` (workspace-wide) |
 | `<leader>rn` | `vim.lsp.buf.rename` |
 | `<leader>ca` | `vim.lsp.buf.code_action` |
 | `[d` / `]d` | `vim.diagnostic.goto_prev` / `goto_next` |
-| `<leader>tc` | `:TlaCheck` |
+| `<leader>tc` | `:TlaCheck`   (TLC) |
+| `<leader>tp` | `:TlaProve`   (TLAPS, whole module) |
+| `<leader>tt` | `:TlaProveAt` (TLAPS, single obligation at cursor) |
+| `<leader>tx` | `:TlaProveStop` (TLAPS cancel) |
 
 `:TlaCheck` is a buffer-local user command (`nargs='*'`, `complete='file'`):
 - 0 args → run on current buffer
@@ -253,7 +397,9 @@ Behavior:
 - `rustup target add` each triple before building.
 - Detect whether `zig` and `cargo-zigbuild` are on `$PATH`. If not, wrap each cross-build invocation in `nix-shell -p zig cargo-zigbuild --run "..."` so it works out-of-the-box on NixOS without polluting the user's profile.
 - macOS builds will print `warning: invoking "xcrun" ...: No such file or directory` — that's expected when no Xcode SDK is present. The binary still links against zig's libSystem stub and runs fine for a stdio Rust binary that only uses std + tokio + spawning subprocesses. Don't fail the build on this warning.
-- Read the version from `Cargo.toml` and stage artifacts as `release/dist/tla_lsp-<version>-<triple>{,.exe}`.
+- Read the version from `Cargo.toml` and stage artifacts as `release/dist/tla_lsp-<version>-<triple>.tar.gz`. **Each binary archive contains exactly one file**: the binary, renamed to the simple `tla_lsp` (or `tla_lsp.exe` for Windows targets) with no nested directory, so users can `tar -xzf` and drop the binary straight onto `$PATH`. No source, no deps, no debug symbols.
+- Also build a **source archive** `tla_lsp-<version>-source.tar.gz` containing a buildable copy of the tree under a top-level dir `tla_lsp-<version>-source/`. Include `Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `examples/`, `scripts/`, `.github/`, `README.md`, `.gitignore`. **Exclude** `target/`, `dist/`, `.claude/`, and any other build/IDE ephemera. The archive must `cargo check`/`cargo build --release` cleanly after extraction with no further setup.
+- After all builds, write a `release/dist/SHA256SUMS` file alongside the tarballs (`sha256sum tla_lsp-*.tar.gz > SHA256SUMS`).
 
 The script must `set -euo pipefail` and live at `release/scripts/build-all.sh` with executable bit set.
 
@@ -267,9 +413,11 @@ Matrix:
 - `macos-13` → `x86_64-apple-darwin`
 - `windows-latest` → `x86_64-pc-windows-msvc` (MSVC toolchain — easier than `-gnu` on the GHA Windows runner)
 
-Steps per matrix entry: checkout, install rust + target via `dtolnay/rust-toolchain@stable`, cache via `Swatinem/rust-cache@v2`, `cargo build --release --target <triple>`, copy/rename the binary into `dist/`, upload-artifact.
+Steps per matrix entry: checkout, install rust + target via `dtolnay/rust-toolchain@stable`, cache via `Swatinem/rust-cache@v2`, `cargo build --release --target <triple>`, then **package the binary as `tla_lsp-<version>-<triple>.tar.gz`** with the same flat layout the local script produces (binary alone, renamed to `tla_lsp`/`tla_lsp.exe`), then `upload-artifact`.
 
-Final `release` job (only on tag push, with `permissions: contents: write`): download all artifacts, push them to a GitHub Release via `softprops/action-gh-release@v2` with `generate_release_notes: true`.
+A separate `source` job (one ubuntu runner, no matrix) checks out and bundles the source archive `tla_lsp-<version>-source.tar.gz` exactly the way the local script does it, then uploads as its own artifact.
+
+Final `release` job (depends on both `build` and `source`, only on tag push, `permissions: contents: write`): download all artifacts, generate `SHA256SUMS` from the tarballs, push them all to a GitHub Release via `softprops/action-gh-release@v2` with `generate_release_notes: true`.
 
 Add `/dist` to `release/.gitignore`.
 
@@ -314,12 +462,17 @@ After you've built and tested everything: the user opens `~/bakery/MCBakery.tla`
 - `<leader>rn` on `MaxOther` renames it across the file (no false-positives in `MCBakery.tla`); `<leader>rn` on `Bakery` in the `MODULE` line of `Bakery.tla` renames the module **and** the file simultaneously
 - `:TlaCheck` opens a bottom split, streams TLC's output line-by-line, ends with `── OK — TLC exit 0 ──`
 - Pointing `:TlaCheck` at a deliberately broken model produces a quickfix list of trace states that `:cnext` walks through, with each entry jumping to the right `(line, col)` in the underlying `.tla` file
+- `:TlaProve` on a small module with one provable theorem (`THEOREM Easy == \A n \in Nat : n + 0 = n  OBVIOUS`) and one bogus theorem (`THEOREM Bogus == \A n \in Nat : n + 1 = n  OBVIOUS`) produces a `✓ proved [smt]` extmark next to `Easy` and a `✗ failed [isabelle]` extmark + diagnostic next to `Bogus`. Re-running `:TlaProve` immediately afterward completes in well under a second with a `✓ cached` extmark next to `Easy` (proving that fingerprint-cache incrementality is wired through to the editor).
+- `:TlaProveAt` with the cursor inside a single proof step verifies just that obligation (uses tlapm's `--toolbox <line> <line>`), so a focused step in a long proof file doesn't have to re-check every other obligation.
+- `:TlaProveStop` (mapped to `<leader>tx`) sent during a long-running proof: the tlapm subprocess is SIGKILLed within ~50 ms, the proof buffer footer reads `── ⊘ TLAPS cancelled (exit -1) ──`, and a `WARN` toast pops. `:TlaCheckStop` works the same for TLC.
+- `gr` on a top-level operator surfaces every usage across every `*.tla` file in the workspace — including cross-module references (e.g. `gr` on `Procs` defined in `Bakery.tla` finds the call sites in `MCBakery.tla` too). When `includeDeclaration=false`, the declaration site is filtered out; with the default `true`, it's included.
 
-And running `release/scripts/build-all.sh` produces four binaries in `release/dist/`:
+And running `release/scripts/build-all.sh` produces five release tarballs plus a `SHA256SUMS` file in `release/dist/`:
 
-- `tla_lsp-<version>-x86_64-unknown-linux-gnu` (ELF)
-- `tla_lsp-<version>-x86_64-pc-windows-gnu.exe` (PE32+)
-- `tla_lsp-<version>-aarch64-apple-darwin` (Mach-O arm64)
-- `tla_lsp-<version>-x86_64-apple-darwin` (Mach-O x86_64)
+- `tla_lsp-<version>-x86_64-unknown-linux-gnu.tar.gz`  → contains `tla_lsp` (ELF)
+- `tla_lsp-<version>-x86_64-pc-windows-gnu.tar.gz`     → contains `tla_lsp.exe` (PE32+)
+- `tla_lsp-<version>-aarch64-apple-darwin.tar.gz`      → contains `tla_lsp` (Mach-O arm64)
+- `tla_lsp-<version>-x86_64-apple-darwin.tar.gz`       → contains `tla_lsp` (Mach-O x86_64)
+- `tla_lsp-<version>-source.tar.gz`                    → contains the buildable source tree under `tla_lsp-<version>-source/` — `cargo build --release` after extraction must succeed with no further setup
 
-…each ~4–5 MB, ready to drag into a GitHub Release.
+Binary tarballs are ~1.7–1.9 MB each (single-file flat layout); the source tarball is ~30 KB. All ready to drag into a GitHub Release.
