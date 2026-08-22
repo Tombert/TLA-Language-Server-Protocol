@@ -39,6 +39,19 @@ The server expects three external tools on `$PATH` (resolved at runtime):
 - `serde` (with `derive`) + `serde_json` for the custom-notification payload
 - `tempfile`, `anyhow`, `tracing` + `tracing-subscriber` (env-filter, log to stderr so `:LspLog` captures)
 
+## Memory / allocation discipline
+
+The server keeps **at most one heap copy of any document text, ever**. Lean on the borrow checker; share via `Arc` only at storage boundaries. Concretely:
+
+- **`Document.text` is `Arc<str>`**, not `String`. The DashMap entry, the debounced SANY task, and every rename/reference scan hold refcounts on one allocation. `did_open`/`did_change`/`did_save` convert the incoming `String` into the `Arc` once and hand out clones (atomic refcount bumps — `store()` returns the `Arc<str>` it inserted). The text is immutable; since sync is FULL, an edit swaps in a whole new `Arc`, so in-flight tasks keep a consistent snapshot of the old revision (RCU-style — no locks, readers never block writers).
+- **The line-offset table is `Vec<u32>`**, not `Vec<usize>` (TLA+ sources are nowhere near 4 GB).
+- **Symbols borrow.** `Symbol<'a>` holds `name: &'a str` sliced from the scanned text. The extractor is a callback-driven `fn scan<'a>(text: &'a str, f: impl FnMut(Symbol<'a>) -> ControlFlow<()>)` so `find_definition` early-exits at the first match without materializing anything; `collect` is a thin Vec-building wrapper over `scan`. Owned `String`s appear only at the LSP boundary (`DocumentSymbol`, `CompletionItem`), where the protocol types force them.
+- **Completion dedups on `HashSet<&str>`** — builtins are `'static`, buffer symbols borrow the text; no per-candidate `String`.
+- **`OpenTexts` snapshot:** rename and references take a one-shot snapshot of open buffers keyed by canonical path (`HashMap<PathBuf, Arc<str>>`), taken once per request so the workspace file loop doesn't re-canonicalize every open doc for every file on disk. Per-file text comes back as a `FileText` enum — `Open(Arc<str>)` (refcount bump) or `Disk(String)` (the single `String` the read produced) — implementing `Deref<Target = str>`. Never convert a disk `String` into an `Arc` (that's an extra copy).
+- **SANY output parsing takes a line iterator**, not a concatenated string: feed `stdout.lines()`, then one empty seam line iff stdout ends with `\n` (reproducing what `format!("{stdout}\n{stderr}")` would have produced at the boundary), then `stderr.lines()`. The temp-path `.replace()` in diagnostic messages only runs when the message actually contains the path; block flushing iterates `drain(..)` directly with no intermediate `Vec`.
+- **Notification `kind` fields are `Cow<'static, str>`** in `TlcOutputParams`/`TlapsEventParams`, so the per-line stream events (`"stdout"`/`"stderr"`) serialize their static tags without a heap alloc each.
+- **General rule:** never `.to_string()`/`.clone()` buffer-sized data. Inside a handler with no `.await` between lookup and use, hold the DashMap guard and borrow straight from it (hover does this — one map lookup, everything borrowed). Copy only cursor-word-sized strings out of guards when the guard must be dropped before workspace iteration (deadlock hygiene). Don't box enum variants just to appease clippy's `large_enum_variant` when the variant is a transient stack value — boxing would *add* an allocation (`FeedResult` in `tlaps.rs` carries an `#[allow]`-worthy warning on purpose).
+
 ## Project layout
 
 ```
@@ -55,7 +68,7 @@ tla_lsp/                       # repo root
     ├── src/
     │   ├── main.rs            # tokio + tower_lsp::Server::new(...).serve(service)
     │   ├── server.rs          # LanguageServer impl, capability advertisement, debounced diagnostics
-    │   ├── document.rs        # text + line offsets + word_at(Position) (ASCII-only is fine for v1)
+    │   ├── document.rs        # Arc<str> text + u32 line offsets + word_at(Position) (ASCII-only is fine for v1)
     │   ├── sany.rs            # SANY subprocess + output → Diagnostic parser
     │   ├── tla_jar.rs         # resolve_jar() + resolve_java()
     │   ├── workspace.rs       # walk EXTENDS chains across .tla files
@@ -147,9 +160,11 @@ Dedupe by name.
 
 `references_provider: true`. For the symbol under the cursor, walk every `*.tla` file under the workspace root using the same comment/string-aware identifier scanner the rename feature uses, and return all occurrences as `Location`s. Refuse short identifiers (length < 2) and reserved keywords up front so `gr` doesn't dump every occurrence of `i` or `LET` in a project.
 
-Honor `params.context.includeDeclaration`: when false, run `symbols::find_definition` against each unique URI in the result set (memoized) and drop any location whose range matches the declaration's selection range. The declaration may live in a different module than the cursor, so iterate per-URI rather than only checking the originating file.
+Honor `params.context.includeDeclaration`: when false, drop any location whose range matches the declaration's selection range in its own file. The declaration may live in a different module than the cursor, so this is per-file: compute `symbols::find_definition` for each file **during the main occurrence pass, while that file's text is already in hand** — never re-read files in a second pass.
 
-The helpers `find_identifier_occurrences`, `find_tla_files`, `open_buffer_text_for`, and `canon` are shared with `rename.rs`; expose them as `pub(crate)` rather than duplicating the logic.
+The helpers `find_identifier_occurrences`, `find_tla_files`, `canon`, and the `OpenTexts`/`FileText` machinery are shared with `rename.rs`; expose them as `pub(crate)` rather than duplicating the logic.
+
+Unit-test the `includeDeclaration` behavior (tempdir + one module: 3 hits with the declaration, 2 without, and the dropped one is the decl site).
 
 ### 6. Rename (`textDocument/rename` + `textDocument/prepareRename`)
 
@@ -240,7 +255,7 @@ Stream them via a custom notification:
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TlapsEventParams {
-    pub kind: String,                // "started" | "count" | "obligation" | "stdout" | "stderr" | "finished"
+    pub kind: Cow<'static, str>,     // "started" | "count" | "obligation" | "stdout" | "stderr" | "finished"
     pub spec: Option<String>,
     pub spec_dir: Option<String>,
     pub total: Option<u32>,          // count
@@ -290,7 +305,7 @@ java -XX:+UseParallelGC -DTLA-Library=<spec_dir> -cp <jar> tlc2.TLC \
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TlcOutputParams {
-    pub kind: String,            // "started" | "stdout" | "stderr" | "finished"
+    pub kind: Cow<'static, str>, // "started" | "stdout" | "stderr" | "finished"
     pub spec: Option<String>,    // module name; sent on started + finished
     pub spec_dir: Option<String>,// dir containing the spec; for resolving trace modules
     pub line: Option<String>,    // present on stdout / stderr
@@ -430,6 +445,7 @@ Before declaring done:
    - SANY parser: 4 cases (message-then-location, location-then-message, inline-point, multi-error)
    - Symbol extractor: 3 cases
    - Rename scanner: word boundaries, line comments, block comments, nested block comments, strings, module-decl detection, identifier validation
+   - References: `includeDeclaration` true/false against a tempdir module (declaration site dropped when false)
 3. `cargo test --test sany_smoke` — actually runs SANY against `examples/Broken.tla` (must yield "Unknown operator: `NotDefined'" diagnostic) and `examples/Counter.tla` (must be clean). Tests skip cleanly if `tla2tools.jar`/`java` cannot be resolved.
 4. End-to-end LSP smoke test (Python over stdio is fine):
    - `initialize` returns the right capabilities
@@ -443,7 +459,8 @@ Before declaring done:
 - Default to no comments; only add a comment when the *why* is non-obvious (e.g., why `-DTLA-Library` instead of `-I`, why we pair location-only stanzas with the next block, why we need `DeserializeOwned` on the notification params even though we never deserialize them — `lsp_types::notification::Notification` requires it).
 - Don't add error handling for impossible cases; do bail with a useful message at every system boundary (process spawn, file IO, jar resolution).
 - Unicode columns are out of scope: column counters can treat byte offsets as UTF-16 code units (TLA+ source is ASCII in practice).
-- Don't implement workspace symbols, references, formatting, semantic tokens, PlusCal round-trip, or TLC cancellation in this pass — leave them as TODOs in the README.
+- Don't implement workspace symbols, formatting, semantic tokens, or PlusCal round-trip — leave them as TODOs in the README. (References and TLC/TLAPS cancellation *are* in scope; see §5b and §7c.)
+- Follow the **Memory / allocation discipline** section throughout: it is a requirement of the build, not an optional optimization pass.
 
 ## Memory / preferences to know about this user
 
